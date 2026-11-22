@@ -7,6 +7,7 @@
 #define MEM_WORDS 2048
 #define NUM_REGS 32
 #define EMPTY_PC 0xffffffffu
+#define BTB_SIZE 256
 
 enum {
 	OP_NOP = 0x00, OP_ADD = 0x02, OP_ADDI = 0x03, OP_SUB = 0x04, OP_SUBI = 0x05,
@@ -42,9 +43,17 @@ typedef struct {
 	int taken;
 } Latch;
 
+typedef struct {
+	int valid;
+	uint32_t tag;
+	uint32_t target;
+	int ctr;
+} BtbEntry;
+
 static uint32_t mem[MEM_WORDS];
 static int32_t regs[NUM_REGS];
 static long counts[256];
+static BtbEntry btb[BTB_SIZE];
 
 static int32_t add32(int32_t a, int32_t b) {
 	return (int32_t)((uint32_t)a + (uint32_t)b);
@@ -89,6 +98,40 @@ void load_memory(const char *path) {
 static uint32_t fetch_word(uint32_t address) {
 	uint32_t index = address >> 2;
 	return index < MEM_WORDS ? mem[index] : 0;
+}
+
+static void predict(uint32_t pc, int *taken, uint32_t *next) {
+	BtbEntry *e = &btb[(pc >> 2) % BTB_SIZE];
+	if (e->valid && e->tag == pc && e->ctr >= 2) {
+		*taken = 1;
+		*next = e->target;
+	} else {
+		*taken = 0;
+		*next = pc + 4;
+	}
+}
+
+static void train(uint32_t pc, int taken, uint32_t target) {
+	BtbEntry *e = &btb[(pc >> 2) % BTB_SIZE];
+	int hit = e->valid && e->tag == pc;
+	if (taken) {
+		if (hit) {
+			if (e->ctr < 3) e->ctr++;
+			e->target = target;
+		} else {
+			e->valid = 1;
+			e->tag = pc;
+			e->target = target;
+			e->ctr = 2;
+		}
+	} else if (hit && e->ctr > 0) {
+		c->ctr--;
+	}
+}
+
+static void forget(uint32_t pc) {
+	BtbEntry *e = &btb[(pc >> 2) % BTB_SIZE];
+	if (e->valid && e->tag == pc) e->valid = 0;
 }
 
 static Latch decode_word(uint32_t pc, uint32_t w) {
@@ -139,6 +182,18 @@ bool is_branch(uint32_t op) {
 	}
 }
 
+static bool result_ready(const Latch *l, int stage) {
+	if (stage == 2) return true;
+	if (l->op == OP_LD) return false;
+	if (stage == 1) return true;
+	switch (l->op) {
+		case OP_ADD: case OP_ADDI: case OP_SUB: case OP_SUBI: case OP_MOV:
+			return true;
+		default:
+			return false;
+	}
+}
+
 static void ex1_stage(Latch *l) {
 	switch (l->op) {
 		case OP_ADD: l->result = add32(l->v1, l->v2); break;
@@ -149,9 +204,10 @@ static void ex1_stage(Latch *l) {
 		case OP_LD: case OP_ST:
 			     l->addr = (uint32_t)add32(l->v1, l->imm);
 			     break;
-		case OP_B: case OP_CBZ: case OP_CBNZ: case OP_CBNEG:
-			     l->target = l->pc + 4u * (uint32_t)l->imm;
-			     break;
+		case OP_B: l->target = l->pc + 4u * (uint32_t)l->imm; l->taken = 1; break;
+		case OP_CBZ: l->target = l->pc + 4u * (uint32_t)l->imm; l->taken = (l->v1 == 0); break;
+		case OP_CBNZ: l->target = l->pc + 4u * (uint32_t)l->imm; l->taken = (l->v1 != 0); break;
+		case OP_CBNEG: l->target = l->pc + 4u * (uint32_t)l->imm; l->taken = (l->v1 < 0); break;
 		default:
 			     break;
 	}
@@ -163,10 +219,6 @@ static void ex2_stage(Latch *l) {
 		case OP_MULI: l->result = mul32(l->v1, l->imm); break;
 		case OP_DIV: l->result = div32(l->v1, l->v2); break;
 		case OP_DIVI: l->result = div32(l->v1, l->imm); break;
-		case OP_B: l->taken = 1; break;
-		case OP_CBZ: l->taken = (l->v1 == 0); break;
-		case OP_CBNZ: l->taken = (l->v1 != 0); break;
-		case OP_CBNEG: l->taken = (l->v1 < 0); break;
 		default:
 			       break;
 	}
@@ -213,47 +265,66 @@ int main(int argc,char **argv) {
 		if (w.op != OP_NOP) {counts[w.op]++; total++;}
 		if (w.op == OP_EXIT) {cycles = cycle + 1; break; }
 
-		mem_stage(&m);
-		ex2_stage(&e2);
-		ex1_stage(&e1);
-
-		// DR
-		d1 = d.valid ? decode_word(d.pc, d.word): empty_latch();
-		older[0] = &e1; older[1] = &e2; older[2] = &m;
-		srcs[0] = d1.src1; srcs[1] = d1.src2;
-		for (i = 0; i < 2 && hz_reg < 0; i++) {
+		// EX1
+		prod[0] = &e2; prod[1] = &m; prod[2] = &m;
+		srcs[0] = e1.src1; srcs[1] = e1.src2;
+		for (i = 0; i < 2; i++) {
+			vals[i] = 0;
 			if (srcs[i] < 0) continue;
 			for (k = 0; k < 3; k++) {
-				if (older[k]->dest == srcs[i]) {hz_reg = srcs[i]; hz_stage = k; break;}
+				if (prod[k]->dest == srcs[i]) break;
+			}
+			if (k == 3) {
+				vals[i] = regs[srcs[i]];
+			} else if (result_ready(prod[k], k)) {
+				vals[i] = prod[k]->result;
+			} else if (hz_reg < 0) {
+				hz_reg = srcs[i]; hz_stage = k;
 			}
 		}
-		if (hz_reg >= 0) {
-			printf("Data hazard... register X%d will be written by the instruction in the %s stage\n", hz_reg, stage_name[hz_stage]);
-		}
-		if (d1.src1 >= 0) d1.v1 = regs[d1.src1];
-		if (d1.src2 >= 0) d1.v2 = regs[d1.src2];
+		stall = (hz_reg >= 0);
 
-		// Control hazadr
-		squash = is_branch(e2.op) && e2.taken;
-		if (squash) {printf("Control hazard... squashing ID, and EX1 and resetting PC\n");}
-		stall = (hz_reg >= 0) && !squash;
+		if (stall) {
+			printf("Data hazard... register X%d will be written by the instruction in the %s stage\n", hz_reg, stage_name[hz_stage]);
+		} else {
+			e1.v1 = vals[0]; e1.v2 = vals[1];
+			ex1_stage(&e1);
+			if (is_branch(e1.op)) {
+				actual_next = e1.taken ? e1.target: e1.pc + 4;
+				squash = (actual_next != e1.pred_next);
+				train(e1.pc, e1.taken, e1.target);
+			} else if (e1.pred_taken) {
+				actual_next = e1.pc + 4;
+				squash = 1;
+				forget(e1.pc);
+			}
+
+			if (squash) {printf("Control hazard... squashing ID, and EX1 and resetting PC\n");}
+		}
+		
+		ex2_stage(&e2);
+		mem_stage(&m);
 
 		// Advance
 		w = m;
 		m = e2;
-		e2 = e1;
-		if (squash) {
+		if (stall) {
 			e2 = empty_latch();
+			e2.pc = e1.pc;
+		} else if (squash) {
+			e2 = e1;
 			e1 = empty_latch();
-			d.valid = 0; d.pc = EMPTY_PC;
-			pc = m.target;
-		} else if (stall) {
-			e1 = empty_latch();
-			e1.pc = d.pc;
+			d.valid = 0; d.pc = EMPTY_PC; d.pred_taken = 0;
+			pc = actual_next;
 		} else {
+			Latch d1 = d.valid ? decode_word(d.pc, d.word): empty_latch();
+			d1.pred_taken = d.valid ? d.pred_taken: 0;
+			d1.pred_next = d.pred_next;
+			e2 = e1;
 			e1 = d1;
 			d.pc = pc; d.word = fetch_word(pc); d.valid = 1;
-			pc += 4;
+			predict(;c, &d.pred_taken, &d.pred_next);
+			pc = d.pred_next;
 		}
 	}
 
