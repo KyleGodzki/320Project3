@@ -328,7 +328,7 @@ int main(int argc,char **argv) {
 			e2 = e1;
 			e1 = d1;
 			d.pc = pc; d.word = fetch_word(pc); d.valid = 1;
-			predict(c, &d.pred_taken, &d.pred_next);
+			predict(pc, &d.pred_taken, &d.pred_next);
 			pc = d.pred_next;
 		}
 	}
