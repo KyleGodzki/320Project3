@@ -29,6 +29,8 @@ typedef struct {
 	uint32_t pc;
 	uint32_t word;
 	int valid;
+	int pred_taken;
+	uint32_t pred_next;
 } IfDr;
 
 typedef struct {
@@ -41,6 +43,8 @@ typedef struct {
 	uint32_t addr;
 	uint32_t target;
 	int taken;
+	int pred_taken;
+	uint32_t pred_next;
 } Latch;
 
 typedef struct {
@@ -125,7 +129,7 @@ static void train(uint32_t pc, int taken, uint32_t target) {
 			e->ctr = 2;
 		}
 	} else if (hit && e->ctr > 0) {
-		c->ctr--;
+		e->ctr--;
 	}
 }
 
@@ -236,7 +240,7 @@ static void mem_stage(Latch *l) {
 
 
 int main(int argc,char **argv) {
-	static const char *stage_name[3] = {"ex1", "ex2", "mem"};
+	static const char *stage_name[2] = {"ex2", "mem"};
 	uint32_t pc = 0;
 	IfDr d = {EMPTY_PC, 0, 0};
 	Latch e1 = empty_latch(), e2 = empty_latch(), m = empty_latch(), w = empty_latch();
@@ -253,10 +257,11 @@ int main(int argc,char **argv) {
 	printf("== ------+----------+----------+----------+----------+----------+----------|\n");
 
 	for (cycle = 0; ; cycle++) {
-		Latch d1;
-		const Latch *older[3];
-		int hz_reg = -1, hz_stage = -1, stall, squash, i, k;
+		const Latch *prod[3];
+		int hz_reg = -1, hz_stage = -1, stall = 0, squash = 0, i, k;
 		int srcs[2];
+		int32_t vals[2];
+		uint32_t actual_next = 0;
 
 		printf("== %5ld | %8x | %8x | %8x | %8x | %8x | %8x |\n", cycle, pc, d.valid ? d.pc: EMPTY_PC, e1.pc, e2.pc, m.pc, w.pc);
 
@@ -266,7 +271,7 @@ int main(int argc,char **argv) {
 		if (w.op == OP_EXIT) {cycles = cycle + 1; break; }
 
 		// EX1
-		prod[0] = &e2; prod[1] = &m; prod[2] = &m;
+		prod[0] = &e2; prod[1] = &m; prod[2] = &w;
 		srcs[0] = e1.src1; srcs[1] = e1.src2;
 		for (i = 0; i < 2; i++) {
 			vals[i] = 0;
@@ -323,7 +328,7 @@ int main(int argc,char **argv) {
 			e2 = e1;
 			e1 = d1;
 			d.pc = pc; d.word = fetch_word(pc); d.valid = 1;
-			predict(;c, &d.pred_taken, &d.pred_next);
+			predict(c, &d.pred_taken, &d.pred_next);
 			pc = d.pred_next;
 		}
 	}
