@@ -1,1 +1,9 @@
-Description would go here!
+1. Data forwarding has been implemented. Operands are now obtained in EX1 and not DR from the register file or its forwarded from the youngest earlier instruction in EX2, MEM or WB that writes the register.
+
+2. Data hazard detection is moved from DR to EX1. If the result is not ready yet then we hold the first 3 stages and a bubble enters EX2.
+
+3. Branches are resolved in EX1 instead of EX2. Taken/not-taken and target determined in EX1, and EX1 updates the PC and squashes if the prediction was wrong. EX2 only finishes MUL and DIV. Misprediction squashes DR and the fetch.
+
+4. Branch prediction in IF. 256 entry branch target buffer that's tagged with the full PC. Each entry holds the target and a 2 bit counter. Hit with counter >= 2. Predict taken and fetch from the target and otherwise fetch PC + 4. Training happens in EX1 where a taken branch allocates or increments. A not taken branch on a hit decrements.
+
+All these new features lead to a large increase in IPC for the different examples used from project 2 (c2f, gcd, factor).
